@@ -1184,21 +1184,22 @@ class LinearAttentionCacheLayerMixin(ABC):
             )
         for i in range(self.number_of_states):
             tokens_to_remove = abs(tokens_to_remove)
-            # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
-            if tokens_to_remove == 0:
-                self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
-            # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
-            # need more for the next forward
-            else:
-                # Crop the conv states
-                self.conv_states[i] = self.conv_states[i][
-                    ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
-                ]
-                # Reassign the recurrent states (if they exist, as recurrent state is optional)
-                if self.is_recurrent_states_initialized[i]:
-                    self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
-            # Drop all the history
+            if self.is_conv_states_initialized[i]:
+                # In this case, simply restrict the size of the conv_states back to `conv_kernel_size` without cropping
+                if tokens_to_remove == 0:
+                    self.conv_states[i] = self.conv_states[i][..., -self.conv_kernel_size[i] :]
+                # This both crop the last `tokens_to_remove`, as well as resize the conv states to `conv_kernel_size` as we never
+                # need more for the next forward
+                else:
+                    # Crop the conv states
+                    self.conv_states[i] = self.conv_states[i][
+                        ..., -tokens_to_remove - self.conv_kernel_size[i] : -tokens_to_remove
+                    ]
+            # Reassign the recurrent states (if they exist, as recurrent state is optional)
             if self.is_recurrent_states_initialized[i]:
+                if tokens_to_remove != 0:
+                    self.recurrent_states[i] = self.recurrent_states_history[i][-tokens_to_remove]
+                # Drop all the history
                 self.recurrent_states_history[i] = []
 
     def get_max_length(self) -> int:
@@ -1408,6 +1409,10 @@ class LinearAttentionAndStaticFullAttentionLayer(LinearAttentionLayer, StaticLay
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticLayer.reorder_cache(self, beam_idx)
 
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticLayer.crop(self, tokens_to_remove)
+
 
 class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, StaticSlidingWindowLayer):
     def __init__(self, max_cache_len: int, sliding_window: int, number_of_states: int = 1, **kwargs):
@@ -1423,6 +1428,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         if len(args) == 0 and len(kwargs) in (1, 2, 3):
             LinearAttentionLayer.lazy_initialization(self, **kwargs)
 
+    @property
+    def is_croppable(self) -> bool:
+        return StaticSlidingWindowLayer.is_croppable.fget(self)
+
     def reset(self) -> None:
         LinearAttentionLayer.reset(self)
         StaticSlidingWindowLayer.reset(self)
@@ -1431,6 +1440,10 @@ class LinearAttentionAndStaticSlidingWindowAttentionLayer(LinearAttentionLayer, 
         """Reorders the cache for beam search, given the selected beam indices."""
         LinearAttentionLayer.reorder_cache(self, beam_idx)
         StaticSlidingWindowLayer.reorder_cache(self, beam_idx)
+
+    def crop(self, tokens_to_remove: int) -> None:
+        LinearAttentionLayer.crop(self, tokens_to_remove)
+        StaticSlidingWindowLayer.crop(self, tokens_to_remove)
 
 
 class DummyLayer:
