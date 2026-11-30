@@ -13,16 +13,22 @@
 # limitations under the License.
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
-from functools import wraps
+from functools import lru_cache, wraps
+from typing import Literal
 
 from ..utils import logging
 from ..utils.generic import GeneralInterface
 from ..utils.import_utils import (
+    is_cuda_stream_capturing,
+    is_jit_tracing,
     is_torch_available,
+    is_torch_fx_proxy,
     is_torch_greater_or_equal,
     is_torch_less_or_equal,
     is_torchdynamo_compiling,
+    is_torchdynamo_exporting,
 )
 from .deepgemm import deepgemm_bf16_experts_forward
 from .sonicmoe import sonicmoe_experts_forward
@@ -537,10 +543,23 @@ def grouped_mm_experts_forward(
     return final_hidden_states.to(hidden_states.dtype)
 
 
+def auto_experts_forward(
+    self: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    top_k_index: torch.Tensor,
+    top_k_weights: torch.Tensor,
+) -> torch.Tensor:
+    """`batched_mm` or `grouped_mm`, whichever is faster on these tokens (see `get_best_experts_implementation`)."""
+    if get_best_experts_implementation(self, hidden_states, top_k_index) == "batched_mm":
+        return batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    return grouped_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 class ExpertsInterface(GeneralInterface):
     """Interface for registering custom experts forward functions."""
 
     _global_mapping = {
+        "auto": auto_experts_forward,
         "deepgemm": deepgemm_bf16_experts_forward,
         "batched_mm": batched_mm_experts_forward,
         "grouped_mm": grouped_mm_experts_forward,
@@ -563,6 +582,100 @@ class ExpertsInterface(GeneralInterface):
 
 
 ALL_EXPERTS_FUNCTIONS = ExpertsInterface()
+
+
+def get_best_experts_implementation(
+    experts: torch.nn.Module, hidden_states: torch.Tensor, top_k_index: torch.Tensor
+) -> Literal["batched_mm", "grouped_mm"]:
+    """
+    The faster of `batched_mm` and `grouped_mm` on these tokens. `grouped_mm` reads each expert hit once, while
+    `batched_mm` copies one expert per token and top-k slot: it only wins when its fewer kernel launches outweigh the
+    copies, i.e. for few tokens and small experts. `grouped_mm` is kept off CUDA, with gradients, and when traced for
+    any token count (`torch.export`, `torch.jit`, `torch.fx`), unless a CUDA graph is capturing and `grouped_mm` would
+    sync, which only `batched_mm` survives.
+    """
+    weight = experts.gate_up_proj if experts.has_gate else experts.up_proj
+    if weight.device.type != "cuda":
+        return "grouped_mm"
+
+    compiling = is_torchdynamo_compiling()
+    # A CUDA graph only captures eager code
+    capturing = not compiling and is_cuda_stream_capturing()
+    training = torch.is_grad_enabled() and (hidden_states.requires_grad or weight.requires_grad)
+    tracing = is_torchdynamo_exporting() or is_jit_tracing() or is_torch_fx_proxy(hidden_states)
+    return _best_experts_implementation(
+        device=weight.device,
+        dtype=weight.dtype,
+        up_shape=tuple(weight.shape),
+        down_shape=tuple(experts.down_proj.shape),
+        num_tokens=hidden_states.shape[0],
+        top_k=top_k_index.shape[-1],
+        compiling=compiling,
+        capturing=capturing,
+        training=training,
+        tracing=tracing,
+    )
+
+
+@lru_cache(maxsize=1024)
+def _best_experts_implementation(
+    device: torch.device,
+    dtype: torch.dtype,
+    up_shape: tuple[int, ...],
+    down_shape: tuple[int, ...],
+    num_tokens: int,
+    top_k: int,
+    compiling: bool,
+    capturing: bool,
+    training: bool,
+    tracing: bool,
+) -> Literal["batched_mm", "grouped_mm"]:
+    # Without a native kernel (anything but Hopper and Blackwell datacenter GPUs in bf16), torch's grouped matmul syncs
+    # with the host, which a CUDA graph can't capture. FP8 experts run a Triton kernel instead, which doesn't sync.
+    native_grouped_mm = torch.cuda.get_device_capability(device)[0] in (9, 10) and dtype == torch.bfloat16
+    grouped_mm_syncs = dtype.itemsize > 1 and not native_grouped_mm
+    if grouped_mm_syncs and capturing:
+        return "batched_mm"
+    # With gradients, `batched_mm`'s backward would keep the copies. Traced for any token count, it would copy them at
+    # prefill sizes too.
+    if training or tracing:
+        return "grouped_mm"
+
+    properties = torch.cuda.get_device_properties(device)
+    # Double data rate memory: two transfers per clock (kHz) over the bus (bits)
+    bandwidth = 2 * properties.memory_clock_rate * 1e3 * properties.memory_bus_width / 8
+    num_experts = up_shape[0]
+    # Biases and scales are negligible next to the projections
+    expert_bytes = (math.prod(up_shape) + math.prod(down_shape)) * dtype.itemsize / num_experts
+    # Experts hit by tokens routed uniformly
+    experts_hit = num_experts * (1 - (1 - top_k / num_experts) ** num_tokens)
+    # `batched_mm` copies one expert per token and top-k slot and reads the copies back
+    batched_gpu_latency = 3 * num_tokens * top_k * expert_bytes / bandwidth
+    grouped_gpu_latency = experts_hit * expert_bytes / bandwidth
+
+    if compiling and not grouped_mm_syncs:
+        # The graph may be replayed in a CUDA graph (`generate`'s compiled decoding): no host work left, and ~5 us per
+        # kernel on the GPU, of which `batched_mm` launches 9 and `grouped_mm` 7
+        graph_kernel_latency = 5e-6
+        batched_latency = batched_gpu_latency + 9 * graph_kernel_latency
+        grouped_latency = grouped_gpu_latency + 7 * graph_kernel_latency
+    else:
+        # In eager, a decoder layer launches ~64 kernels outside its experts, ~12 us each from Python (measured: 63-66,
+        # and 9-16 us on six host CPUs). `batched_mm` adds 9 and never syncs, so its layer costs max(host, GPU) time.
+        # `grouped_mm` adds 18 and its matmuls: 2 with a native kernel, else ~2.5 per expert hit from torch's C++ loop
+        # (~7 us each) and a sync, which leaves the GPU idle while the host launches: host and GPU times add up.
+        kernels_outside_experts, kernel_launch_latency, cpp_kernel_launch_latency = 64, 12e-6, 7e-6
+        batched_launch_latency = (kernels_outside_experts + 9) * kernel_launch_latency
+        grouped_launch_latency = (kernels_outside_experts + 18) * kernel_launch_latency
+        batched_latency = max(batched_launch_latency, batched_gpu_latency)
+        if grouped_mm_syncs:
+            grouped_matmul_launch_latency = 2.5 * experts_hit * cpp_kernel_launch_latency
+            grouped_latency = grouped_launch_latency + grouped_matmul_launch_latency + grouped_gpu_latency
+        else:
+            grouped_matmul_launch_latency = 2 * kernel_launch_latency
+            grouped_latency = max(grouped_launch_latency + grouped_matmul_launch_latency, grouped_gpu_latency)
+
+    return "batched_mm" if batched_latency < grouped_latency else "grouped_mm"
 
 
 def _default_apply_gate(self, gate_up_out: torch.Tensor) -> torch.Tensor:
