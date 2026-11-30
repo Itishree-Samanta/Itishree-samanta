@@ -185,6 +185,25 @@ class AutoTokenizerTest(unittest.TestCase):
             AutoTokenizer.from_pretrained("./", tokenizer_type="xxx")
 
     @require_tokenizers
+    @require_sentencepiece
+    @parameterized.expand(
+        [
+            ("sentencepiece", "google/umt5-small", "spiece.model"),
+            ("tiktoken", "NousResearch/Llama-3.2-1B", "original/tokenizer.model"),
+            ("tekken", "mistralai/Ministral-8B-Instruct-2410", "tekken.json"),
+        ]
+    )
+    def test_convert_from(self, convert_from, repo_id, vocab_file):
+        # The checkpoint has both a vocabulary file and a `tokenizer.json`: by default, `tokenizer.json` is loaded
+        default_tokenizer = TokenizersBackend.from_pretrained(repo_id)
+        self.assertEqual(default_tokenizer.files_loaded, ["tokenizer.json"])
+
+        # With `convert_from`, it's converted from the vocabulary file and `tokenizer.json` is ignored
+        tokenizer = TokenizersBackend.from_pretrained(repo_id, convert_from=convert_from)
+        self.assertTrue(tokenizer.vocab_file.endswith(vocab_file))
+        self.assertEqual(tokenizer.files_loaded, [os.path.basename(vocab_file)])
+
+    @require_tokenizers
     def test_tokenizer_identifier_with_correct_config(self):
         for tokenizer_class in [BertTokenizer, AutoTokenizer]:
             tokenizer = tokenizer_class.from_pretrained("wietsedv/bert-base-dutch-cased")
