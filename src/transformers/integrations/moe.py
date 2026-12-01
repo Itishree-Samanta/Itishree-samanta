@@ -109,6 +109,28 @@ def _batched_linear(
     return out
 
 
+def _weighted_sum(rows: torch.Tensor, weights: torch.Tensor, chunk_bytes: int = 2**28) -> torch.Tensor:
+    """Sum each token's expert outputs weighted by their routing weights, in chunks of tokens.
+
+    Args:
+        rows (`torch.Tensor`): Expert outputs of shape (num_tokens, num_top_k, hidden_dim), in token order.
+        weights (`torch.Tensor`): Routing weights of shape (num_tokens, num_top_k).
+        chunk_bytes (`int`, *optional*, defaults to 256 MiB): Size of the weighted rows of one chunk.
+    Returns:
+        `torch.Tensor`: Output of shape (num_tokens, hidden_dim), in the dtype of `rows`.
+    """
+    # Routers often return float32 weights, which would promote the whole (S, hidden_dim) product to float32 (and
+    # its gradients with it). Chunking keeps the same float32 sums while only one chunk of them is alive at a time.
+    num_top_k, hidden_dim = rows.shape[1:]
+    itemsize = torch.promote_types(rows.dtype, weights.dtype).itemsize
+    chunk = max(1, chunk_bytes // (num_top_k * hidden_dim * itemsize))
+    if torch.compiler.is_compiling() or rows.shape[0] <= chunk:
+        return (rows * weights.unsqueeze(-1)).sum(dim=1).to(rows.dtype)
+    return torch.cat(
+        [(r * w.unsqueeze(-1)).sum(dim=1).to(rows.dtype) for r, w in zip(rows.split(chunk), weights.split(chunk))]
+    )
+
+
 def batched_mm_experts_forward(
     self: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -172,13 +194,14 @@ def batched_mm_experts_forward(
     if sentinel_mask is not None:
         # Zero weights already drop these from the output; the mask keeps them out of the router gradient.
         sample_weights = sample_weights.masked_fill(sentinel_mask, 0.0)
-    weighted_out = proj_out * sample_weights.unsqueeze(-1)  # (S, hidden_dim)
 
     # Accumulate results using deterministic reshape+sum instead of index_add_
     # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
     # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
     # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
-    final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)
+    final_hidden_states = _weighted_sum(
+        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+    )
 
     return final_hidden_states.to(hidden_states.dtype)
 
@@ -439,7 +462,6 @@ def grouped_mm_experts_forward(
     # Sort by expert for grouped processing
     expert_ids_g, perm = torch.sort(expert_ids)
     selected_hidden_states_g = hidden_states[perm // num_top_k]
-    sample_weights_g = sample_weights[perm]
 
     # Compute offsets for grouped_mm
     # using histc instead of bincount to avoid cuda graph issues
@@ -520,19 +542,21 @@ def grouped_mm_experts_forward(
     if self.has_post_expert_norm:
         proj_out = self.post_expert_norm(proj_out)
 
-    # Apply routing weights
-    weighted_out = proj_out * sample_weights_g.unsqueeze(-1)  # (S, hidden_dim)
-
-    # Restore original order
-    inv_perm = torch.empty_like(perm)
-    inv_perm[perm] = torch.arange(perm.size(0), device=device)
-    weighted_out = weighted_out[inv_perm]  # (S, hidden_dim)
+    # Restore original order: a gather is faster, but its backward sorts and accumulates, while index_copy_'s is a gather
+    if proj_out.requires_grad:
+        proj_out = torch.empty_like(proj_out).index_copy_(0, perm, proj_out)  # (S, hidden_dim)
+    else:
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(perm.size(0), device=device)
+        proj_out = proj_out[inv_perm]  # (S, hidden_dim)
 
     # Accumulate results using deterministic reshape+sum instead of index_add_
     # index_add_ with duplicate indices is non-deterministic on CUDA due to atomicAdd
     # index_add_ accumulates in-place using the dtype of the output tensor (fp16/bf16)
     # reshape+sum accumulates in fp32 which is more stable for low precision training/inference.
-    final_hidden_states = weighted_out.view(num_tokens, num_top_k, hidden_dim).sum(dim=1)
+    final_hidden_states = _weighted_sum(
+        proj_out.view(num_tokens, num_top_k, hidden_dim), sample_weights.view(num_tokens, num_top_k)
+    )
 
     return final_hidden_states.to(hidden_states.dtype)
 
