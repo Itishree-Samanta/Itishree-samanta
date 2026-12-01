@@ -21,6 +21,7 @@ from torch import nn
 
 from ... import initialization as init
 from ...cache_utils import Cache
+from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
 from ...modeling_rope_utils import RopeParameters, dynamic_rope_update, yarn_apply_mscale
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel, slice_logits_to_keep
@@ -249,6 +250,7 @@ class DeepseekV2Attention(nn.Module):
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
 
         self.is_causal = True
+        self.is_mla = True
 
         self.q_proj = (
             None

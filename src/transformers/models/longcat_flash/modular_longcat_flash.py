@@ -21,7 +21,7 @@ from torch import nn
 from ... import initialization as init
 from ...cache_utils import Cache, DynamicCache
 from ...masking_utils import create_causal_mask
-from ...modeling_flash_attention_utils import FlashAttentionKwargs
+from ...modeling_flash_attention_utils import FlashAttentionKwargs, flash_attn_can_use_latents
 from ...modeling_layers import GradientCheckpointingLayer
 from ...modeling_outputs import MoeModelOutputWithPast
 from ...modeling_utils import ALL_ATTENTION_FUNCTIONS, PreTrainedModel
@@ -174,7 +174,12 @@ class LongcatFlashMLA(DeepseekV32Attention):
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
 
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
+        key_length = k_rot.shape[2]
+        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
+            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
+        else:
+            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
 
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
@@ -188,6 +193,7 @@ class LongcatFlashMLA(DeepseekV32Attention):
             attention_mask,
             dropout=0.0 if not self.training else self.attention_dropout,
             scaling=self.scaling,
+            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 

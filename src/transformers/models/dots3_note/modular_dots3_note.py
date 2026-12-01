@@ -29,6 +29,7 @@ from ...cache_utils import Cache, DynamicCache
 from ...configuration_utils import PreTrainedConfig
 from ...feature_extraction_utils import BatchFeature
 from ...masking_utils import create_bidirectional_mask, create_causal_mask, create_sliding_window_causal_mask
+from ...modeling_flash_attention_utils import flash_attn_can_use_latents
 from ...modeling_outputs import (
     BaseModelOutputWithPooling,
     MoeModelOutputWithPast,
@@ -523,7 +524,12 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             k_pass, k_rot = cache.update(k_pass, k_rot, self.layer_idx, kwargs=kwargs)
 
         query_states = torch.cat((q_pass, q_rot), dim=-1)
-        key_states, value_states = self.expand_kv(k_pass, k_rot)
+        # Use the KV latents directly when it is supported and cheaper than expanding them, e.g. when decoding
+        key_length = k_rot.shape[2]
+        if flash_attn_can_use_latents(self, seq_length, key_length, **kwargs):
+            (key_states, value_states), kv_latent_weight = (k_rot, k_pass), self.kv_b_proj.weight
+        else:
+            (key_states, value_states), kv_latent_weight = self.expand_kv(k_pass, k_rot), None
 
         sparse_indices = None
         if self.indexer is not None:
@@ -561,6 +567,7 @@ class Dots3NoteTextAttention(DeepseekV3Attention):
             scaling=self.scaling,
             sliding_window=self.sliding_window,
             indices=sparse_indices,
+            kv_latent_weight=kv_latent_weight,
             **kwargs,
         )
 
