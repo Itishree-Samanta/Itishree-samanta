@@ -249,7 +249,7 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
     def test_model_base_model_prefix(self):
         pass
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only image-related inputs from the full set of inputs, for testing `get_image_features`.
 
@@ -258,14 +258,6 @@ class FuyuModelTest(ModelTesterMixin, GenerationTesterMixin, PipelineTesterMixin
         config, inputs_dict = self.model_tester.prepare_config_and_inputs_for_common()
         inputs_dict = {"pixel_values": inputs_dict["image_patches"]}
         return config, inputs_dict
-
-    @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip("Skip get_image_features tests as Fuyu's image features originate from a simple Linear")
-    def test_get_image_features_attentions(self):
-        pass
 
 
 @slow

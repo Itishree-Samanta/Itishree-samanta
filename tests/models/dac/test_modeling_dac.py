@@ -117,7 +117,6 @@ class DacModelTest(ModelTesterMixin, PipelineTesterMixin, unittest.TestCase):
     model_tester_class = DacModelTester
 
     all_model_classes = (DacModel,) if is_torch_available() else ()
-    is_encoder_decoder = True
 
     test_resize_embeddings = False
     pipeline_model_mapping = {"feature-extraction": DacModel} if is_torch_available() else {}

@@ -224,7 +224,7 @@ class NeoMMEModelTest(ModelTesterMixin, unittest.TestCase):
         self.config_tester = ConfigTester(self, config_class=NeoMMEConfig)
         _patch_residual_init(self)
 
-    def _image_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         config = self.model_tester.get_config()
         pixel_values = floats_tensor([self.model_tester.batch_size, config.patch_dim])
         return config, {"pixel_values": pixel_values}
@@ -260,14 +260,6 @@ class NeoMMEModelTest(ModelTesterMixin, unittest.TestCase):
 
     @unittest.skip(reason="the generic test cannot read a heterogeneous global window; custom coverage is below")
     def test_sliding_window_mask(self):
-        pass
-
-    @unittest.skip(reason="NeoMME's image feature extractor is a single patch MLP without intermediate states")
-    def test_get_image_features_hidden_states(self):
-        pass
-
-    @unittest.skip(reason="NeoMME's image feature extractor is a patch MLP without attention layers")
-    def test_get_image_features_attentions(self):
         pass
 
     def test_grouped_query_heads_validated(self):

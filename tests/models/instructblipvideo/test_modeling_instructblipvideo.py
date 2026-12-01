@@ -357,7 +357,6 @@ class InstructBlipVideoTextModelDecoderOnlyTester:
         self.num_labels = num_labels
         self.type_sequence_label_size = type_sequence_label_size
         self.word_embed_proj_dim = word_embed_proj_dim
-        self.is_encoder_decoder = False
 
     def prepare_config_and_inputs(self):
         config = self.get_config()
@@ -787,7 +786,7 @@ class InstructBlipVideoForConditionalGenerationDecoderOnlyTest(
                     ):
                         raise ValueError("The eager model should not have SDPA attention layers")
 
-    def _video_features_prepare_config_and_inputs(self):
+    def _features_prepare_config_and_inputs(self, modality):
         """
         Helper method to extract only video-related inputs from the full set of inputs, for testing `get_video_features`.
 

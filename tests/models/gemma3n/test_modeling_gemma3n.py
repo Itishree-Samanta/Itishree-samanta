@@ -56,7 +56,6 @@ from ...test_configuration_common import ConfigTester
 from ...test_modeling_common import (
     TEST_EAGER_MATCHES_SDPA_INFERENCE_PARAMETERIZATION,
     ModelTesterMixin,
-    _test_eager_matches_sdpa_inference,
     floats_tensor,
     ids_tensor,
 )
@@ -375,8 +374,7 @@ class Gemma3nTextModelTest(CausalLMModelTest, unittest.TestCase):
             ("cuda", True, torch.float16): 5e-3,
         }
 
-        _test_eager_matches_sdpa_inference(
-            self,
+        self._test_eager_matches_sdpa_inference(
             name,
             dtype,
             padding_side,
@@ -718,7 +716,7 @@ class Gemma3nVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unitt
         self.assertEqual(gradient_clipping.dtype, torch.float16)
         self.assertEqual(gradient_clipping.item(), torch.finfo(torch.float16).max)
 
-    def _image_features_get_expected_num_hidden_states(self, model_tester=None):
+    def _features_get_expected_num_hidden_states(self, modality, model_tester=None):
         return 2
 
     @parameterized.expand([True, False, None])
@@ -811,7 +809,7 @@ class Gemma3nVision2TextModelTest(ModelTesterMixin, GenerationTesterMixin, unitt
             ("cuda", True, torch.float16): 5e-3,
         }
 
-        _test_eager_matches_sdpa_inference(
+        self._test_eager_matches_sdpa_inference(
             self,
             name,
             dtype,
